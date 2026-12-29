@@ -97,6 +97,10 @@ class Meter : Form {
  }
  protected override void OnPaint(PaintEventArgs e){
   var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+  // Fit the content uniformly inside the resized frame to keep the dial round.
+  float zoom=Math.Min(Width/(BaseWidth*scale),Height/(BaseHeight*scale));
+  g.TranslateTransform((Width-BaseWidth*scale*zoom)/2,(Height-BaseHeight*scale*zoom)/2);
+  g.ScaleTransform(zoom,zoom);
   double ratio=cap==0?0:Math.Min(1,(double)used/cap);
   Color accent=ColorTranslator.FromHtml(ratio>=.9?"#FF957E":ratio>=.7?"#FFCB76":"#61E2BA");
   var muted=Color.FromArgb(184,199,209);
@@ -118,6 +122,50 @@ class Meter : Form {
  Point? pinned;
  Point down,origin;
  bool pressed,dragging;
+ int BaseWidth {get{return mini?60:177;}}
+ int BaseHeight {get{return expanded&&!mini?130:62;}}
+ int wide=100,tall=100,startWide,startTall,edge;
+ Size initial;
+ const int LeftEdge=1,RightEdge=2,TopEdge=4,BottomEdge=8;
+ static int Limit(double value){return Math.Max(65,Math.Min(300,(int)Math.Round(value)));}
+ int Hit(Point p){
+  int grip=Math.Min(S(7),Math.Min(Width,Height)/6);
+  int corner=Math.Min(S(15),Math.Min(Width,Height)/4);
+  bool side=p.X<corner||p.X>=Width-corner;
+  bool end=p.Y<corner||p.Y>=Height-corner;
+  int n=side&&end?corner:grip;
+  return (p.X<n?LeftEdge:p.X>=Width-n?RightEdge:0) |
+         (p.Y<n?TopEdge:p.Y>=Height-n?BottomEdge:0);
+ }
+ static Cursor Pointer(int h){
+  if(h==0)return Cursors.Hand;
+  if(h<=2)return Cursors.SizeWE;
+  if(h==4||h==8)return Cursors.SizeNS;
+  return h==5||h==10?Cursors.SizeNWSE:Cursors.SizeNESW;
+ }
+ void ResizeFrame(int w,int h){
+  if(Width==w && Height==h)return;
+  Size=new Size(w,h);
+  using(var path=Box(new RectangleF(0,0,w,h),Math.Min(S(14),Math.Min(w,h)/4))){
+   var old=Region;Region=new Region(path);if(old!=null)old.Dispose();
+  }
+  Invalidate();
+ }
+ void ResizeDrag(int dx,int dy){
+  bool horizontal=(edge&3)!=0,vertical=(edge&12)!=0;
+  double fx=1.0+((edge&LeftEdge)!=0?-dx:dx)/(double)initial.Width;
+  double fy=1.0+((edge&TopEdge)!=0?-dy:dy)/(double)initial.Height;
+  if(horizontal&&vertical){
+   double factor=Math.Abs(fx-1)>Math.Abs(fy-1)?fx:fy;
+   fx=fy=Math.Max(65.0/Math.Min(startWide,startTall),
+                  Math.Min(300.0/Math.Max(startWide,startTall),factor));
+  }
+  wide=horizontal?Limit(startWide*fx):startWide;
+  tall=vertical?Limit(startTall*fy):startTall;
+  ResizeFrame(S(BaseWidth*wide/100.0),S(BaseHeight*tall/100.0));
+  Location=new Point(origin.X+((edge&LeftEdge)!=0?initial.Width-Width:0),
+                     origin.Y+((edge&TopEdge)!=0?initial.Height-Height:0));
+ }
  ToolStripMenuItem small;
  static Point Fit(Point p,Size size,Rectangle area){
   return new Point(Math.Max(area.Left,Math.Min(p.X,area.Right-size.Width)),
@@ -127,24 +175,33 @@ class Meter : Form {
   try{
    var fields=File.ReadAllText(positionFile).Trim().Split(',');
    int x,y;
-   if(fields.Length==2 && int.TryParse(fields[0],out x) && int.TryParse(fields[1],out y))
+   if(fields.Length>=2 && int.TryParse(fields[0],out x) && int.TryParse(fields[1],out y))
     pinned=new Point(x,y);
+   int w,h;
+   if(fields.Length==4 && int.TryParse(fields[2],out w) && int.TryParse(fields[3],out h)){
+    wide=Limit(w);tall=Limit(h);
+   }
   }catch(IOException){}catch(UnauthorizedAccessException){}
  }
  void SavePosition(){
   try{
-   if(!pinned.HasValue){File.Delete(positionFile);return;}
-   File.WriteAllText(positionFile,pinned.Value.X+","+pinned.Value.Y);
+   if(!pinned.HasValue && wide==100 && tall==100){File.Delete(positionFile);return;}
+   string coords=pinned.HasValue?pinned.Value.X+","+pinned.Value.Y:",";
+   File.WriteAllText(positionFile,coords+","+wide+","+tall);
   }catch(Exception ex){MessageBox.Show("无法保存位置："+ex.Message);}
  }
  void BeginDrag(Point cursor){
   pressed=true;dragging=false;down=cursor;origin=Location;tip.Hide(this);
+  initial=Size;startWide=wide;startTall=tall;
+  edge=Hit(new Point(cursor.X-Left,cursor.Y-Top));
  }
  void MoveDrag(Point cursor){
   if(!pressed)return;
   int dx=cursor.X-down.X,dy=cursor.Y-down.Y;
   if(!dragging && Math.Abs(dx)<S(4) && Math.Abs(dy)<S(4))return;
-  dragging=true;Cursor=Cursors.SizeAll;
+  dragging=true;
+  if(edge!=0){Cursor=Pointer(edge);ResizeDrag(dx,dy);return;}
+  Cursor=Cursors.SizeAll;
   Location=new Point(origin.X+dx,origin.Y+dy);
  }
  void FinishDrag(Point cursor){
@@ -172,6 +229,13 @@ class Meter : Form {
   small=new ToolStripMenuItem("仅显示圆环");small.CheckOnClick=true;
   small.CheckedChanged+=delegate{compact=small.Checked;expanded=false;};menu.Items.Add(small);
   menu.Items.Add("恢复默认位置（跟随输入框）",null,delegate{pinned=null;SavePosition();});
+  var zoomMenu=new ToolStripMenuItem("整体大小");
+  foreach(int value in new[]{65,75,85,100,125,150,175,200,250,300}){
+   int target=value;
+   zoomMenu.DropDownItems.Add(value+"%",null,delegate{wide=tall=target;SavePosition();});
+  }
+  menu.Items.Add(zoomMenu);
+  menu.Items.Add("恢复默认大小",null,delegate{wide=tall=100;SavePosition();});
   string link=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Context Meter.lnk");
   var auto=new ToolStripMenuItem("登录 Windows 时启动");auto.Checked=File.Exists(link);
   auto.Click+=delegate{
@@ -188,12 +252,12 @@ class Meter : Form {
   MouseDown+=delegate(object o,MouseEventArgs e){
    if(e.Button==MouseButtons.Left){Capture=true;BeginDrag(PointToScreen(e.Location));}
   };
-  MouseMove+=delegate(object o,MouseEventArgs e){MoveDrag(PointToScreen(e.Location));};
+  MouseMove+=delegate(object o,MouseEventArgs e){if(!pressed){Cursor=Pointer(Hit(e.Location));return;}MoveDrag(PointToScreen(e.Location));};
   MouseUp+=delegate(object o,MouseEventArgs e){
    if(e.Button==MouseButtons.Left){FinishDrag(PointToScreen(e.Location));Capture=false;Invalidate();}
   };
   MouseCaptureChanged+=delegate{
-   if(!Capture && pressed){pressed=dragging=false;Cursor=Cursors.Hand;Location=origin;}
+   if(!Capture && pressed){pressed=dragging=false;Cursor=Cursors.Hand;wide=startWide;tall=startTall;ResizeFrame(initial.Width,initial.Height);Location=origin;}
   };
   timer.Interval=900;timer.Tick+=delegate{Tick();};timer.Start();
  }
@@ -207,19 +271,16 @@ class Meter : Form {
    Read(id);scale=GetDpiForWindow(w)/96f;
    var bounds=pinned.HasValue?System.Windows.Rect.Empty:AutomationElement.FromHandle(w).Current.BoundingRectangle;
    mini=compact||(!pinned.HasValue && !expanded && b.Left-bounds.Left<S(210));
-   int width=S(mini?60:177),height=S(expanded&&!mini?130:62);
+   int width=S(BaseWidth*wide/100.0),height=S(BaseHeight*tall/100.0);
    int x=0,y=0;
    if(!pinned.HasValue){
    x=(int)b.Left-S(26)-width;y=(int)b.Top-S(12);
    if(x<bounds.Left+S(4)){x=(int)b.Left;y=(int)b.Top-height-S(26);}
    y=Math.Min(y,(int)bounds.Bottom-height-S(8));
    }
-   if(Width!=width||Height!=height){
-    Size=new Size(width,height);
-    using(var path=Box(new RectangleF(0,0,width,height),S(14))){var old=Region;Region=new Region(path);if(old!=null)old.Dispose();}
-   }
+   ResizeFrame(width,height);
    Location=pinned.HasValue?Fit(pinned.Value,Size,Screen.FromPoint(pinned.Value).WorkingArea):new Point(x,y);
-   string hint=cap==0?"等待该会话的用量记录":string.Format("最近一次请求估算  {0:N0} / {1:N0} tokens\n剩余约 {2:N0}   ·   {3}\n拖动定位，单击展开，右键恢复默认位置",used,cap,Math.Max(0,cap-used),latest);
+   string hint=cap==0?"等待该会话的用量记录":string.Format("最近一次请求估算  {0:N0} / {1:N0} tokens\n剩余约 {2:N0}   ·   {3}\n拖动中间定位，边缘调宽高，四角缩放",used,cap,Math.Max(0,cap-used),latest);
    if(hint!=last){last=hint;tip.SetToolTip(this,hint);Invalidate();}
    if(!Visible && w==GetForegroundWindow())Show();Invalidate();
   }catch { Hide(); }
@@ -229,9 +290,9 @@ class Meter : Form {
   try{
    var m=new Meter(temp);m.timer.Stop();
    m.Size=new Size(180,64);m.Location=new Point(20,20);
-   m.BeginDrag(new Point(30,30));m.MoveDrag(new Point(130,120));
+   m.BeginDrag(new Point(80,50));m.MoveDrag(new Point(180,140));
    if(m.Location!=new Point(120,110))throw new Exception("drag");
-   m.FinishDrag(new Point(130,120));
+   m.FinishDrag(new Point(180,140));
    if(m.expanded||m.pinned==null)throw new Exception("drag triggered click");
    var saved=m.pinned;m.pinned=null;m.LoadPosition();
    if(m.pinned!=saved)throw new Exception("persistence");
@@ -239,7 +300,18 @@ class Meter : Form {
    if(!m.expanded||m.pinned!=saved)throw new Exception("click threshold");
    if(Fit(new Point(-2500,1100),new Size(180,64),new Rectangle(-1920,0,1920,1080))!=new Point(-1920,1016))
     throw new Exception("screen bounds");
-   m.pinned=null;m.SavePosition();
+   m.expanded=false;m.Location=new Point(20,20);m.ResizeFrame(177,62);
+   m.BeginDrag(new Point(195,50));m.FinishDrag(new Point(230,50));
+   if(m.wide!=120||m.tall!=100)throw new Exception("width");
+   var bottom=new Point(m.Left+50,m.Bottom-2);
+   m.BeginDrag(bottom);m.FinishDrag(new Point(bottom.X,bottom.Y+31));
+   if(m.wide!=120||m.tall!=150)throw new Exception("height");
+   var corner=new Point(m.Right-7,m.Bottom-7);
+   m.BeginDrag(corner);m.FinishDrag(new Point(corner.X+m.Width,corner.Y+m.Height));
+   if(m.wide!=240||m.tall!=300)throw new Exception("zoom");
+   m.wide=m.tall=100;m.LoadPosition();
+   if(m.wide!=240||m.tall!=300)throw new Exception("saved size");
+   m.wide=m.tall=100;m.pinned=null;m.SavePosition();
    if(File.Exists(temp))throw new Exception("reset");
    var match=usage.Match("{\"last_token_usage\":{\"total_tokens\":12345},\"model_context_window\":200000}");
    if(match.Groups[1].Value!="12345"||match.Groups[2].Value!="200000")throw new Exception("usage");
