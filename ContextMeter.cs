@@ -69,15 +69,31 @@ class Meter : Form {
    }
   }
  }
- static System.Windows.Rect Locate(IntPtr w){
+ static System.Windows.Rect LocateShare(IntPtr w,System.Windows.Rect bounds){
   var root=AutomationElement.FromHandle(w);
-  var edits=root.FindAll(TreeScope.Descendants,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Edit));
+  var names=new OrCondition(new PropertyCondition(AutomationElement.NameProperty,"分享"),
+                            new PropertyCondition(AutomationElement.NameProperty,"共享"),
+                            new PropertyCondition(AutomationElement.NameProperty,"Share"));
+  var match=new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),names);
   var best=System.Windows.Rect.Empty;
-  foreach(AutomationElement el in edits){
+  foreach(AutomationElement el in root.FindAll(TreeScope.Descendants,match)){
    var b=el.Current.BoundingRectangle;
-   if(!b.IsEmpty && b.Width>160 && !el.Current.IsOffscreen && (best.IsEmpty||b.Bottom>best.Bottom))best=b;
+   if(!b.IsEmpty && b.Width>0 && b.Height>0 && !el.Current.IsOffscreen &&
+      b.Left>bounds.Left+bounds.Width/2 && b.Top>=bounds.Top && b.Top<bounds.Top+bounds.Height/3 &&
+      (best.IsEmpty || b.Top<best.Top))best=b;
   }
   return best;
+ }
+ Point BesideShare(System.Windows.Rect bounds,System.Windows.Rect share,int width,int height){
+  // Leave the title bar and the Share hit area accessible, including when expanded.
+  double right=share.IsEmpty?bounds.Right-S(112):share.Left-S(8);
+  double center=share.IsEmpty?bounds.Top+S(59):share.Top+share.Height/2;
+  double x=right-width,y=Math.Max(bounds.Top+S(36),center-height/2.0);
+  if(x<bounds.Left+S(4)){
+   x=Math.Max(bounds.Left+S(4),bounds.Right-width-S(8));
+   y=share.IsEmpty?bounds.Top+S(82):share.Bottom+S(8);
+  }
+  return new Point((int)Math.Round(x),(int)Math.Round(y));
  }
  float scale=1; bool mini=false,expanded=false; string last="";
  readonly ToolTip tip=new ToolTip();
@@ -104,7 +120,7 @@ class Meter : Form {
    g.DrawString(value,font,b,x*scale,y*scale,StringFormat.GenericTypographic);
   }
  }
- int transparency;
+ int transparency=100;
  [StructLayout(LayoutKind.Sequential)]
  struct BitmapHeader {
   public int size,width,height;
@@ -238,7 +254,7 @@ class Meter : Form {
  }
  void SavePosition(){
   try{
-   if(!pinned.HasValue && wide==100 && tall==100 && transparency==0){File.Delete(positionFile);return;}
+   if(!pinned.HasValue && wide==100 && tall==100 && transparency==100){File.Delete(positionFile);return;}
    string coords=pinned.HasValue?pinned.Value.X+","+pinned.Value.Y:",";
    File.WriteAllText(positionFile,coords+","+wide+","+tall+","+transparency);
   }catch(Exception ex){MessageBox.Show("无法保存位置："+ex.Message);}
@@ -281,7 +297,7 @@ class Meter : Form {
   var menu=new ContextMenuStrip();ContextMenuStrip=menu;
   small=new ToolStripMenuItem("仅显示圆环");small.CheckOnClick=true;
   small.CheckedChanged+=delegate{compact=small.Checked;expanded=false;};menu.Items.Add(small);
-  menu.Items.Add("恢复默认位置（跟随输入框）",null,delegate{pinned=null;SavePosition();});
+  menu.Items.Add("恢复默认位置（分享按钮左侧）",null,delegate{pinned=null;SavePosition();});
   var zoomMenu=new ToolStripMenuItem("整体大小");
   foreach(int value in new[]{65,75,85,100,125,150,175,200,250,300}){
    int target=value;
@@ -302,7 +318,7 @@ class Meter : Form {
    Present();
   };
   menu.Closed+=delegate{SavePosition();};
-  menu.Items.Add("恢复不透明背景",null,delegate{slider.Value=0;SavePosition();});
+  menu.Items.Add("恢复默认透明度（100%）",null,delegate{slider.Value=100;SavePosition();});
   menu.Items.Add(new ToolStripSeparator());
   string link=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Context Meter.lnk");
   var auto=new ToolStripMenuItem("登录 Windows 时启动");auto.Checked=File.Exists(link);
@@ -335,19 +351,13 @@ class Meter : Form {
    IntPtr w=GetForegroundWindow();int pid;GetWindowThreadProcessId(w,out pid);
    if(w==IntPtr.Zero||IsIconic(w)||Process.GetProcessById(pid).ProcessName!="ChatGPT"){Hide();return;}
    string id=Route();if(id==""){Hide();return;}
-   var b=pinned.HasValue?System.Windows.Rect.Empty:Locate(w);if(!pinned.HasValue && b.IsEmpty){Hide();return;}
    Read(id);scale=GetDpiForWindow(w)/96f;
    var bounds=pinned.HasValue?System.Windows.Rect.Empty:AutomationElement.FromHandle(w).Current.BoundingRectangle;
-   mini=compact||(!pinned.HasValue && !expanded && b.Left-bounds.Left<S(210));
+   mini=compact;
    int width=S(BaseWidth*wide/100.0),height=S(BaseHeight*tall/100.0);
-   int x=0,y=0;
-   if(!pinned.HasValue){
-   x=(int)b.Left-S(26)-width;y=(int)b.Top-S(12);
-   if(x<bounds.Left+S(4)){x=(int)b.Left;y=(int)b.Top-height-S(26);}
-   y=Math.Min(y,(int)bounds.Bottom-height-S(8));
-   }
    ResizeFrame(width,height);
-   Location=pinned.HasValue?Fit(pinned.Value,Size,Screen.FromPoint(pinned.Value).WorkingArea):new Point(x,y);
+   Location=pinned.HasValue?Fit(pinned.Value,Size,Screen.FromPoint(pinned.Value).WorkingArea):
+    BesideShare(bounds,LocateShare(w,bounds),width,height);
    string hint=cap==0?"等待该会话的用量记录":string.Format("最近一次请求估算  {0:N0} / {1:N0} tokens\n剩余约 {2:N0}   ·   {3}\n拖动中间定位，边缘调宽高，四角缩放",used,cap,Math.Max(0,cap-used),latest);
    if(hint!=last){last=hint;tip.SetToolTip(this,hint);}
    if(!Visible && w==GetForegroundWindow())Show();
@@ -358,6 +368,12 @@ class Meter : Form {
   string temp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString()+".txt");
   try{
    var m=new Meter(temp);m.timer.Stop();
+   if(m.transparency!=100)throw new Exception("default transparency");
+   var panel=new System.Windows.Rect(0,0,1600,900);
+   var share=new System.Windows.Rect(1430,46,30,30);
+   Point anchor=m.BesideShare(panel,share,150,50);
+   if(anchor.X+150!=1422 || anchor.Y+25!=61)throw new Exception("share alignment");
+   if(m.BesideShare(panel,System.Windows.Rect.Empty,150,50).X!=1338)throw new Exception("fallback");
    m.Size=new Size(180,64);m.Location=new Point(20,20);
    m.BeginDrag(new Point(80,50));m.MoveDrag(new Point(180,140));
    if(m.Location!=new Point(120,110))throw new Exception("drag");
@@ -401,8 +417,8 @@ class Meter : Form {
         bmp.GetPixel(12,31).A<250 || bmp.GetPixel(0,0).A!=0)throw new Exception("pixel alpha");
     }
    }
-   m.SavePosition();m.transparency=0;m.LoadPosition();
-   if(m.transparency!=100)throw new Exception("saved transparency");
+   m.transparency=43;m.SavePosition();m.transparency=0;m.LoadPosition();
+   if(m.transparency!=43)throw new Exception("saved transparency");
    m.Present();
    m.Dispose();
   }finally{File.Delete(temp);}
