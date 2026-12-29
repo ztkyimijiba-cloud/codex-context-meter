@@ -1,0 +1,9 @@
+bin/
+*.exe
+*.zip
+*.pdb
+*.txt
+*.jsonl
+*.sqlite*
+*.log
+.vs/
