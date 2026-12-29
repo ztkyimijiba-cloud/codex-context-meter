@@ -83,7 +83,7 @@ class Meter : Form {
  readonly ToolTip tip=new ToolTip();
  readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
  protected override bool ShowWithoutActivation {get{return true;}}
- protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=0x08000080;return p;}}
+ protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=0x08080080;return p;}}
  int S(double n){return (int)Math.Round(scale*n);}
  string Pct(){return cap==0?"—":(100.0*used/cap).ToString("0.0")+"%";}
  static string K(long n){return (n/1000.0).ToString("0.#")+"k";}
@@ -93,10 +93,65 @@ class Meter : Form {
  }
  void Label(Graphics g,string value,float x,float y,float pts,Color c,bool bold){
   using(var font=new Font("Microsoft YaHei UI",pts*scale,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))
-  using(var b=new SolidBrush(c))g.DrawString(value,font,b,x*scale,y*scale,StringFormat.GenericTypographic);
+  using(var b=new SolidBrush(c)){
+   if(transparency>=45){
+    using(var shade=new SolidBrush(Color.FromArgb(200,16,24,32))){
+     float offset=Math.Max(1,scale*0.8f);
+     for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)
+      if(dx!=0||dy!=0)g.DrawString(value,font,shade,x*scale+offset*dx,y*scale+offset*dy,StringFormat.GenericTypographic);
+    }
+   }
+   g.DrawString(value,font,b,x*scale,y*scale,StringFormat.GenericTypographic);
+  }
  }
- protected override void OnPaint(PaintEventArgs e){
-  var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+ int transparency;
+ [StructLayout(LayoutKind.Sequential)]
+ struct BitmapHeader {
+  public int size,width,height;
+  public short planes,bits;
+  public int compression,bytes,xppm,yppm,colors,important;
+ }
+ [StructLayout(LayoutKind.Sequential,Pack=1)]
+ struct Blend { public byte op,flags,alpha,format; }
+ [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+ [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc,ref BitmapHeader info,uint usage,out IntPtr pixels,IntPtr section,uint offset);
+ [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+ [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+ [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+ [DllImport("user32.dll",SetLastError=true)]
+ static extern bool UpdateLayeredWindow(IntPtr hwnd,IntPtr screen,IntPtr dest,ref Size size,
+    IntPtr dc,ref Point source,uint key,ref Blend blend,uint flags);
+ // Keep alpha per pixel. Form.Opacity would also fade the text and ring.
+ void Present(){
+  if(!IsHandleCreated||IsDisposed||Width<1||Height<1)return;
+  IntPtr dc=CreateCompatibleDC(IntPtr.Zero),dib=IntPtr.Zero,old=IntPtr.Zero,pixels;
+  if(dc==IntPtr.Zero)return;
+  try{
+   var header=new BitmapHeader{size=40,width=Width,height=-Height,planes=1,bits=32};
+   dib=CreateDIBSection(dc,ref header,0,out pixels,IntPtr.Zero,0);
+   if(dib==IntPtr.Zero)return;
+   using(var image=new Bitmap(Width,Height,Width*4,System.Drawing.Imaging.PixelFormat.Format32bppPArgb,pixels))
+   using(var g=Graphics.FromImage(image))DrawMeter(g);
+   old=SelectObject(dc,dib);
+   Size frame=Size;Point source=Point.Empty;
+   var blend=new Blend{alpha=255,format=1};
+   if(!UpdateLayeredWindow(Handle,IntPtr.Zero,IntPtr.Zero,ref frame,dc,ref source,0,ref blend,2))
+    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  }finally{
+   if(old!=IntPtr.Zero)SelectObject(dc,old);
+   if(dib!=IntPtr.Zero)DeleteObject(dib);
+   DeleteDC(dc);
+  }
+ }
+ void DrawMeter(Graphics g){
+  g.Clear(Color.Transparent);
+  g.SmoothingMode=SmoothingMode.AntiAlias;
+  // Alpha 1 at the transparent endpoint preserves drag and context-menu hit testing.
+  int alpha=Math.Max(1,(int)Math.Round(255*(100-transparency)/100.0));
+  using(var bg=new SolidBrush(Color.FromArgb(alpha,BackColor)))
+  using(var shape=Box(new RectangleF(0,0,Width,Height),Math.Min(S(14),Math.Min(Width,Height)/4)))
+   g.FillPath(bg,shape);
+  g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
   // Fit the content uniformly inside the resized frame to keep the dial round.
   float zoom=Math.Min(Width/(BaseWidth*scale),Height/(BaseHeight*scale));
   g.TranslateTransform((Width-BaseWidth*scale*zoom)/2,(Height-BaseHeight*scale*zoom)/2);
@@ -146,10 +201,7 @@ class Meter : Form {
  void ResizeFrame(int w,int h){
   if(Width==w && Height==h)return;
   Size=new Size(w,h);
-  using(var path=Box(new RectangleF(0,0,w,h),Math.Min(S(14),Math.Min(w,h)/4))){
-   var old=Region;Region=new Region(path);if(old!=null)old.Dispose();
-  }
-  Invalidate();
+  Present();
  }
  void ResizeDrag(int dx,int dy){
   bool horizontal=(edge&3)!=0,vertical=(edge&12)!=0;
@@ -178,16 +230,17 @@ class Meter : Form {
    if(fields.Length>=2 && int.TryParse(fields[0],out x) && int.TryParse(fields[1],out y))
     pinned=new Point(x,y);
    int w,h;
-   if(fields.Length==4 && int.TryParse(fields[2],out w) && int.TryParse(fields[3],out h)){
+   if(fields.Length>=4 && int.TryParse(fields[2],out w) && int.TryParse(fields[3],out h)){
     wide=Limit(w);tall=Limit(h);
    }
+   int t;if(fields.Length>=5 && int.TryParse(fields[4],out t))transparency=Math.Max(0,Math.Min(100,t));
   }catch(IOException){}catch(UnauthorizedAccessException){}
  }
  void SavePosition(){
   try{
-   if(!pinned.HasValue && wide==100 && tall==100){File.Delete(positionFile);return;}
+   if(!pinned.HasValue && wide==100 && tall==100 && transparency==0){File.Delete(positionFile);return;}
    string coords=pinned.HasValue?pinned.Value.X+","+pinned.Value.Y:",";
-   File.WriteAllText(positionFile,coords+","+wide+","+tall);
+   File.WriteAllText(positionFile,coords+","+wide+","+tall+","+transparency);
   }catch(Exception ex){MessageBox.Show("无法保存位置："+ex.Message);}
  }
  void BeginDrag(Point cursor){
@@ -236,6 +289,21 @@ class Meter : Form {
   }
   menu.Items.Add(zoomMenu);
   menu.Items.Add("恢复默认大小",null,delegate{wide=tall=100;SavePosition();});
+  menu.Items.Add(new ToolStripSeparator());
+  var caption=new ToolStripLabel("背景透明度  "+transparency+"%");
+  menu.Items.Add(caption);
+  var slider=new TrackBar{Minimum=0,Maximum=100,Value=transparency,SmallChange=1,LargeChange=10,
+      TickFrequency=10,AutoSize=false,Width=218,Height=36,BackColor=SystemColors.Menu};
+  var host=new ToolStripControlHost(slider);
+  menu.Items.Add(host);
+  slider.ValueChanged+=delegate{
+   transparency=slider.Value;
+   caption.Text="背景透明度  "+transparency+"%";
+   Present();
+  };
+  menu.Closed+=delegate{SavePosition();};
+  menu.Items.Add("恢复不透明背景",null,delegate{slider.Value=0;SavePosition();});
+  menu.Items.Add(new ToolStripSeparator());
   string link=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Context Meter.lnk");
   var auto=new ToolStripMenuItem("登录 Windows 时启动");auto.Checked=File.Exists(link);
   auto.Click+=delegate{
@@ -254,7 +322,7 @@ class Meter : Form {
   };
   MouseMove+=delegate(object o,MouseEventArgs e){if(!pressed){Cursor=Pointer(Hit(e.Location));return;}MoveDrag(PointToScreen(e.Location));};
   MouseUp+=delegate(object o,MouseEventArgs e){
-   if(e.Button==MouseButtons.Left){FinishDrag(PointToScreen(e.Location));Capture=false;Invalidate();}
+   if(e.Button==MouseButtons.Left){FinishDrag(PointToScreen(e.Location));Capture=false;Present();}
   };
   MouseCaptureChanged+=delegate{
    if(!Capture && pressed){pressed=dragging=false;Cursor=Cursors.Hand;wide=startWide;tall=startTall;ResizeFrame(initial.Width,initial.Height);Location=origin;}
@@ -281,8 +349,9 @@ class Meter : Form {
    ResizeFrame(width,height);
    Location=pinned.HasValue?Fit(pinned.Value,Size,Screen.FromPoint(pinned.Value).WorkingArea):new Point(x,y);
    string hint=cap==0?"等待该会话的用量记录":string.Format("最近一次请求估算  {0:N0} / {1:N0} tokens\n剩余约 {2:N0}   ·   {3}\n拖动中间定位，边缘调宽高，四角缩放",used,cap,Math.Max(0,cap-used),latest);
-   if(hint!=last){last=hint;tip.SetToolTip(this,hint);Invalidate();}
-   if(!Visible && w==GetForegroundWindow())Show();Invalidate();
+   if(hint!=last){last=hint;tip.SetToolTip(this,hint);}
+   if(!Visible && w==GetForegroundWindow())Show();
+   Present();
   }catch { Hide(); }
  }
  static void SelfTest(){
@@ -315,6 +384,26 @@ class Meter : Form {
    if(File.Exists(temp))throw new Exception("reset");
    var match=usage.Match("{\"last_token_usage\":{\"total_tokens\":12345},\"model_context_window\":200000}");
    if(match.Groups[1].Value!="12345"||match.Groups[2].Value!="200000")throw new Exception("usage");
+   m.ResizeFrame(177,62);
+   TrackBar testSlider=null;
+   foreach(ToolStripItem item in m.ContextMenuStrip.Items){
+    var host=item as ToolStripControlHost;
+    if(host!=null && host.Control is TrackBar)testSlider=(TrackBar)host.Control;
+   }
+   if(testSlider==null)throw new Exception("slider missing");
+   var handle=m.Handle;
+   foreach(int value in new[]{0,50,100}){
+    testSlider.Value=value;
+    if(m.transparency!=value)throw new Exception("slider update");
+    using(var bmp=new Bitmap(177,62,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+     using(var g=Graphics.FromImage(bmp))m.DrawMeter(g);
+     if(Math.Abs(bmp.GetPixel(52,30).A-255*(100-value)/100.0)>1 ||
+        bmp.GetPixel(12,31).A<250 || bmp.GetPixel(0,0).A!=0)throw new Exception("pixel alpha");
+    }
+   }
+   m.SavePosition();m.transparency=0;m.LoadPosition();
+   if(m.transparency!=100)throw new Exception("saved transparency");
+   m.Present();
    m.Dispose();
   }finally{File.Delete(temp);}
  }
